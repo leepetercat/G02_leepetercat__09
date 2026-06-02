@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Random;
 import javax.sound.sampled.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.lang.reflect.*;
 
 public class Tetris extends JFrame {
     public static void main(String[] args) {
@@ -97,7 +98,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private boolean started;
     private final Timer timer;
     private final Random random = new Random();
-    private final ChiptunePlayer musicPlayer;
+    private final BackgroundMusicPlayer musicPlayer;
     private final SoundEffect sfx;
     private static final Path HIGH_SCORE_FILE = Paths.get("highscore.txt");
 
@@ -122,7 +123,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         initGame();
         timer = new Timer(1000, this);
         timer.start();
-        musicPlayer = new ChiptunePlayer();
+        musicPlayer = new BackgroundMusicPlayer();
         sfx = new SoundEffect();
     }
 
@@ -559,66 +560,77 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     @Override
     public void keyTyped(KeyEvent e) {
     }
-    
-    // Simple chiptune-style background player (square-wave synthesis)
-    private class ChiptunePlayer {
-        private final int SAMPLE_RATE = 44100;
-        private Thread thread;
+
+    // Background music player: plays only the specified MP3 file using JLayer.
+    private class BackgroundMusicPlayer {
         private final AtomicBoolean running = new AtomicBoolean(false);
+        private Thread thread;
+        private volatile Object currentPlayer;
+        private volatile Class<?> playerClass;
+        private volatile java.net.URLClassLoader jarLoader;
+
+        private static final String MUSIC_FILE = "Tetris Theme (Piano Version) - 400k Special - Patrik Pietschmann (youtube).mp3";
+        private static final String JAR_FILE = "jlayer-1.0.1.jar";
 
         void startPlaying() {
             if (running.get()) return;
             running.set(true);
-            thread = new Thread(this::runLoop, "ChiptunePlayer");
+            thread = new Thread(() -> {
+                Path mp3Path = Paths.get(MUSIC_FILE);
+                if (!Files.exists(mp3Path)) {
+                    mp3Path = null;
+                }
+
+                boolean canUseMp3 = false;
+                if (mp3Path != null) {
+                    try {
+                        playerClass = Class.forName("javazoom.jl.player.Player");
+                        canUseMp3 = true;
+                    } catch (ClassNotFoundException ignored) {
+                        Path jarPath = Paths.get(JAR_FILE);
+                        if (Files.exists(jarPath)) {
+                            try {
+                                jarLoader = new java.net.URLClassLoader(new java.net.URL[]{jarPath.toUri().toURL()}, getClass().getClassLoader());
+                                playerClass = Class.forName("javazoom.jl.player.Player", true, jarLoader);
+                                canUseMp3 = true;
+                            } catch (Exception ignoredJar) {
+                                canUseMp3 = false;
+                            }
+                        }
+                    }
+                }
+
+                if (canUseMp3) {
+                    while (running.get()) {
+                        try (java.io.FileInputStream fis = new java.io.FileInputStream(mp3Path.toFile())) {
+                            Constructor<?> ctor = playerClass.getConstructor(java.io.InputStream.class);
+                            currentPlayer = ctor.newInstance(fis);
+                            Method play = playerClass.getMethod("play");
+                            play.invoke(currentPlayer);
+                        } catch (Exception e) {
+                            break;
+                        }
+                    }
+                }
+            }, "BackgroundMusic");
             thread.setDaemon(true);
             thread.start();
         }
 
         void stopPlaying() {
             running.set(false);
+            if (playerClass != null && currentPlayer != null) {
+                try {
+                    Method close = playerClass.getMethod("close");
+                    close.invoke(currentPlayer);
+                } catch (Exception ignored) {}
+            }
             if (thread != null) {
-                try { thread.join(200); } catch (InterruptedException ignored) {}
+                try { thread.join(300); } catch (InterruptedException ignored) {}
             }
-        }
-
-        private void runLoop() {
-            AudioFormat format = new AudioFormat(SAMPLE_RATE, 16, 1, true, false);
-            try (SourceDataLine line = AudioSystem.getSourceDataLine(format)) {
-                line.open(format, SAMPLE_RATE);
-                line.start();
-
-                // Simple melody (frequencies in Hz) and durations in ms
-                double[] melody = {659.25, 523.25, 587.33, 659.25, 783.99, 698.46, 659.25, 587.33};
-                int[] dur = {200, 200, 200, 200, 200, 200, 200, 200};
-
-                int idx = 0;
-                while (running.get()) {
-                    double freq = melody[idx % melody.length];
-                    int lengthMs = dur[idx % dur.length];
-                    writeSquare(line, freq, lengthMs, 0.12);
-                    // quick arpeggio
-                    writeSquare(line, freq * 1.5, lengthMs/2, 0.08);
-                    if (!running.get()) break;
-                    idx++;
-                }
-
-                line.drain();
-                line.stop();
-            } catch (LineUnavailableException e) {
-                // ignore audio if unavailable
+            if (jarLoader != null) {
+                try { jarLoader.close(); } catch (IOException ignored) {}
             }
-        }
-
-        private void writeSquare(SourceDataLine line, double freq, int ms, double volume) {
-            int samples = (int)((ms / 1000.0) * SAMPLE_RATE);
-            byte[] buf = new byte[samples * 2];
-            int period = (int)(SAMPLE_RATE / freq);
-            for (int i = 0; i < samples; i++) {
-                short s = (short)((((i % period) < (period/2)) ? 1 : -1) * 32767 * volume);
-                buf[2*i] = (byte)(s & 0xff);
-                buf[2*i+1] = (byte)((s >> 8) & 0xff);
-            }
-            line.write(buf, 0, buf.length);
         }
     }
 
